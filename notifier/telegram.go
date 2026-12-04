@@ -87,84 +87,122 @@ func (t *TelegramNotifier) send(token, chatID, text string) error {
 	return nil
 }
 
-func (t *TelegramNotifier) SendAlert(name, host string, port int, lastError string, duration time.Duration) error {
-	token := t.tokenGetter()
-	chatID := t.chatIDGetter()
+const telegramTimeFormat = "02.01 15:04"
 
-	now := time.Now().Format("2006-01-02 15:04:05")
-	var nameStr string
-	if name != "" {
-		nameStr = fmt.Sprintf("<b>Название:</b> %s\n", html.EscapeString(name))
-	}
-
-	addrDisplay := host
+// targetDisplay returns the title to show in a message, plus the address and
+// protocol label. When the target has no custom name (or it just repeats the
+// address), the title is empty and only the address is rendered.
+func targetDisplay(name, host string, port int) (title, addr, proto string) {
 	if port > 0 {
-		addrDisplay = fmt.Sprintf("%s:%d (TCP)", host, port)
+		addr = fmt.Sprintf("%s:%d", host, port)
+		proto = "TCP"
 	} else {
-		addrDisplay = fmt.Sprintf("%s (ICMP Ping)", host)
+		addr = host
+		proto = "ICMP"
 	}
 
-	text := fmt.Sprintf(
-		"🚨 <b>Внимание! Потеряно соединение с хостом</b>\n\n"+
-			"%s"+
-			"<b>Адрес:</b> <code>%s</code>\n"+
-			"<b>Статус:</b> 🔴 НЕДОСТУПЕН (DOWN)\n"+
-			"<b>Время:</b> %s\n"+
-			"<b>Ошибка:</b> <code>%s</code>\n",
-		nameStr,
-		html.EscapeString(addrDisplay),
-		now,
-		html.EscapeString(lastError),
-	)
+	title = strings.TrimSpace(name)
+	if title == addr {
+		title = ""
+	}
+	return title, addr, proto
+}
 
-	return t.send(token, chatID, text)
+func targetHeader(icon, title, addr, proto, suffix string) string {
+	var b strings.Builder
+
+	if title != "" {
+		b.WriteString(fmt.Sprintf("%s <b>%s</b>", icon, html.EscapeString(title)))
+		if suffix != "" {
+			b.WriteString(" ")
+			b.WriteString(suffix)
+		}
+		b.WriteString("\n")
+		b.WriteString(fmt.Sprintf("<code>%s</code> · %s\n", html.EscapeString(addr), proto))
+	} else {
+		b.WriteString(fmt.Sprintf("%s <b>%s</b> · %s", icon, html.EscapeString(addr), proto))
+		if suffix != "" {
+			b.WriteString(" ")
+			b.WriteString(suffix)
+		}
+		b.WriteString("\n")
+	}
+
+	return b.String()
+}
+
+// formatDowntime renders a duration compactly in Russian, e.g. "12м 34с".
+func formatDowntime(d time.Duration) string {
+	if d < time.Second {
+		d = time.Second
+	}
+	d = d.Round(time.Second)
+
+	total := int64(d / time.Second)
+	days := total / 86400
+	hours := (total % 86400) / 3600
+	mins := (total % 3600) / 60
+	secs := total % 60
+
+	switch {
+	case days > 0:
+		if hours > 0 {
+			return fmt.Sprintf("%dд %dч", days, hours)
+		}
+		return fmt.Sprintf("%dд", days)
+	case hours > 0:
+		if mins > 0 {
+			return fmt.Sprintf("%dч %02dм", hours, mins)
+		}
+		return fmt.Sprintf("%dч", hours)
+	case mins > 0:
+		if secs > 0 {
+			return fmt.Sprintf("%dм %02dс", mins, secs)
+		}
+		return fmt.Sprintf("%dм", mins)
+	default:
+		return fmt.Sprintf("%dс", secs)
+	}
+}
+
+func buildAlertText(name, host string, port int, lastError string, now time.Time) string {
+	title, addr, proto := targetDisplay(name, host, port)
+
+	var b strings.Builder
+	b.WriteString(targetHeader("🔴", title, addr, proto, ""))
+	b.WriteString(fmt.Sprintf("⚠️ %s\n", html.EscapeString(lastError)))
+	b.WriteString(fmt.Sprintf("🕒 %s", now.Format(telegramTimeFormat)))
+	return b.String()
+}
+
+func buildRecoveryText(name, host string, port int, downtime time.Duration, now time.Time) string {
+	title, addr, proto := targetDisplay(name, host, port)
+
+	var b strings.Builder
+	b.WriteString(targetHeader("🟢", title, addr, proto, "— снова в строю"))
+	if downtime > 0 {
+		b.WriteString(fmt.Sprintf("⏱ простой %s\n", formatDowntime(downtime)))
+	}
+	b.WriteString(fmt.Sprintf("🕒 %s", now.Format(telegramTimeFormat)))
+	return b.String()
+}
+
+func (t *TelegramNotifier) SendAlert(name, host string, port int, lastError string, duration time.Duration) error {
+	text := buildAlertText(name, host, port, lastError, time.Now())
+	return t.send(t.tokenGetter(), t.chatIDGetter(), text)
 }
 
 func (t *TelegramNotifier) SendRecovery(name, host string, port int, downtime time.Duration) error {
-	token := t.tokenGetter()
-	chatID := t.chatIDGetter()
-
-	now := time.Now().Format("2006-01-02 15:04:05")
-	var nameStr string
-	if name != "" {
-		nameStr = fmt.Sprintf("<b>Название:</b> %s\n", html.EscapeString(name))
-	}
-
-	addrDisplay := host
-	if port > 0 {
-		addrDisplay = fmt.Sprintf("%s:%d (TCP)", host, port)
-	} else {
-		addrDisplay = fmt.Sprintf("%s (ICMP Ping)", host)
-	}
-
-	downtimeStr := ""
-	if downtime > 0 {
-		downtimeStr = fmt.Sprintf("<b>Время простоя:</b> %s\n", downtime.Round(time.Second).String())
-	}
-
-	text := fmt.Sprintf(
-		"✅ <b>Связь восстановлена!</b>\n\n"+
-			"%s"+
-			"<b>Адрес:</b> <code>%s</code>\n"+
-			"<b>Статус:</b> 🟢 ДОСТУПЕН (UP)\n"+
-			"<b>Время:</b> %s\n"+
-			"%s",
-		nameStr,
-		html.EscapeString(addrDisplay),
-		now,
-		downtimeStr,
-	)
-
-	return t.send(token, chatID, text)
+	text := buildRecoveryText(name, host, port, downtime, time.Now())
+	return t.send(t.tokenGetter(), t.chatIDGetter(), text)
 }
 
 func (t *TelegramNotifier) SendTest(token, chatID string) error {
-	now := time.Now().Format("2006-01-02 15:04:05")
 	text := fmt.Sprintf(
-		"🔔 <b>Тестовое уведомление NetCheck</b>\n\n"+
-			"Интеграция с Telegram настроена успешно!\n"+
-			"<b>Время отправки:</b> %s\n",
-		now,
+		"🔔 <b>Тестовое уведомление NetCheck</b>\n"+
+			"Интеграция с Telegram настроена успешно\n"+
+			"🕒 %s",
+		time.Now().Format(telegramTimeFormat),
 	)
 	return t.send(token, chatID, text)
 }
