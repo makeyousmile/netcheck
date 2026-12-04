@@ -156,11 +156,17 @@ func (c *Checker) CheckTarget(id string) {
 
 			if t.AlertSent {
 				needRecoveryAlert = true
-				if t.LastFailure != nil {
+				// Outage duration is measured from the first failed check,
+				// not from the most recent one. Fall back to LastFailure for
+				// targets that went DOWN before DownSince was introduced.
+				if t.DownSince != nil {
+					downtime = now.Sub(*t.DownSince)
+				} else if t.LastFailure != nil {
 					downtime = now.Sub(*t.LastFailure)
 				}
 				t.AlertSent = false
 			}
+			t.DownSince = nil
 			t.WasUp = true
 			t.LastSuccess = &now
 		})
@@ -192,6 +198,12 @@ func (c *Checker) CheckTarget(id string) {
 			t.Status = "DOWN"
 			t.LatencyMs = 0
 			t.LastError = errMsg
+			// Remember when the outage started. Do not overwrite it on
+			// subsequent failures, otherwise recovery would report only
+			// the time since the previous check instead of total downtime.
+			if t.DownSince == nil {
+				t.DownSince = &now
+			}
 			t.ConsecutiveFailures++
 			t.LastFailure = &now
 			consecutiveCount = t.ConsecutiveFailures

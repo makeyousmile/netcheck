@@ -19,6 +19,7 @@ type MockNotifier struct {
 	recoverCount int
 	lastAlert    string
 	lastError    string
+	lastDowntime time.Duration
 }
 
 func (m *MockNotifier) SendAlert(name, host string, port int, lastError string, duration time.Duration) error {
@@ -34,6 +35,7 @@ func (m *MockNotifier) SendRecovery(name, host string, port int, downtime time.D
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.recoverCount++
+	m.lastDowntime = downtime
 	return nil
 }
 
@@ -368,5 +370,145 @@ func TestParsePingLatencyStrict(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestRecoveryDowntimeMeasuredFromFirstFailure verifies that recovery reports
+// the whole outage duration, not just the time since the last failed check.
+func TestRecoveryDowntimeMeasuredFromFirstFailure(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "netcheck-downtime-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	cfgMgr, err := config.NewManager(filepath.Join(tempDir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(filepath.Join(tempDir, "targets.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+
+	mockNotif := &MockNotifier{}
+	checker := NewChecker(store, cfgMgr, mockNotif)
+
+	target := &Target{
+		Name:     "Downtime Test",
+		Host:     "127.0.0.1",
+		Port:     ln.Addr().(*net.TCPAddr).Port,
+		Interval: 1,
+		Timeout:  1,
+	}
+	if err := store.Add(target); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate an outage that started 90 seconds ago. LastFailure is recent,
+	// so the old implementation would report only a few seconds.
+	downSince := time.Now().Add(-90 * time.Second)
+	lastFailure := time.Now().Add(-2 * time.Second)
+	_, _ = store.Update(target.ID, func(tr *Target) {
+		tr.WasUp = true
+		tr.AlertSent = true
+		tr.Status = "DOWN"
+		tr.ConsecutiveFailures = 3
+		tr.DownSince = &downSince
+		tr.LastFailure = &lastFailure
+	})
+
+	checker.CheckTarget(target.ID)
+
+	updated, _ := store.Get(target.ID)
+	if updated.Status != "UP" {
+		t.Fatalf("Expected status UP after recovery, got %s", updated.Status)
+	}
+	if updated.DownSince != nil {
+		t.Fatalf("Expected DownSince to be cleared after recovery, got %v", updated.DownSince)
+	}
+
+	mockNotif.mu.Lock()
+	downtime := mockNotif.lastDowntime
+	recoverCount := mockNotif.recoverCount
+	mockNotif.mu.Unlock()
+
+	if recoverCount != 1 {
+		t.Fatalf("Expected 1 recovery alert, got %d", recoverCount)
+	}
+	if downtime < 89*time.Second || downtime > 92*time.Second {
+		t.Fatalf("Expected downtime around 90s, got %s", downtime)
+	}
+}
+
+// TestDownSinceNotResetOnRepeatedFailures verifies that every failed check does
+// not move the start of the outage forward.
+func TestDownSinceNotResetOnRepeatedFailures(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "netcheck-downsince-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(tempDir)
+
+	cfgMgr, err := config.NewManager(filepath.Join(tempDir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(filepath.Join(tempDir, "targets.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grab a port that is guaranteed to be closed.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+
+	checker := NewChecker(store, cfgMgr, &MockNotifier{})
+	target := &Target{
+		Name:     "Closed Port",
+		Host:     "127.0.0.1",
+		Port:     closedPort,
+		Interval: 1,
+		Timeout:  1,
+	}
+	if err := store.Add(target); err != nil {
+		t.Fatal(err)
+	}
+
+	checker.CheckTarget(target.ID)
+	first, _ := store.Get(target.ID)
+	if first.DownSince == nil {
+		t.Fatalf("Expected DownSince to be set after first failure")
+	}
+	firstDown := *first.DownSince
+
+	time.Sleep(10 * time.Millisecond)
+	checker.CheckTarget(target.ID)
+
+	second, _ := store.Get(target.ID)
+	if second.DownSince == nil {
+		t.Fatalf("Expected DownSince to stay set after second failure")
+	}
+	if !second.DownSince.Equal(firstDown) {
+		t.Fatalf("DownSince was overwritten by a later failure: %v -> %v", firstDown, *second.DownSince)
 	}
 }

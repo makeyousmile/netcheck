@@ -32,6 +32,7 @@ type Target struct {
 	LastCheck           *time.Time `json:"last_check"`
 	LastSuccess         *time.Time `json:"last_success"`
 	LastFailure         *time.Time `json:"last_failure"`
+	DownSince           *time.Time `json:"down_since"` // Start of the current outage (first failed check), nil when UP
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	WasUp               bool       `json:"was_up"`     // Whether it has been seen UP
 	AlertSent           bool       `json:"alert_sent"` // Whether down alert was already dispatched
